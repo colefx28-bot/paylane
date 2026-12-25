@@ -21,7 +21,7 @@ contract UniversalSepoliaForkTest is Test {
     address relayerOwner = address(0x0517);
 
     bytes32 constant TYPEHASH = keccak256(
-        "UniversalDealIntentV2(address buyer,address provider,uint256 amount,bytes32 nonce,uint64 expiry,bytes32 taskType,bytes32 schemaHash,bytes32 parentDealId,uint256[] milestones,address referrer)"
+        "UniversalDealIntentV3(address buyer,address provider,uint256 amount,bytes32 nonce,uint64 expiry,bytes32 taskType,bytes32 schemaHash,bytes32 parentDealId,uint256[] milestones,address referrer,uint64 deliveryWindow)"
     );
 
     function setUp() public {
@@ -50,7 +50,8 @@ contract UniversalSepoliaForkTest is Test {
             schemaHash: keccak256("{\"type\":\"object\"}"),
             parentDealId: bytes32(0),
             milestones: ms,
-            referrer: address(0)
+            referrer: address(0),
+            deliveryWindow: 0
         });
     }
 
@@ -66,7 +67,8 @@ contract UniversalSepoliaForkTest is Test {
             TYPEHASH, intent.buyer, intent.provider, intent.amount, intent.nonce,
             intent.expiry, intent.taskType, intent.schemaHash, intent.parentDealId,
             keccak256(abi.encodePacked(intent.milestones)),
-            intent.referrer
+            intent.referrer,
+            intent.deliveryWindow
         ));
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSep, structHash));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(buyerPk, digest);

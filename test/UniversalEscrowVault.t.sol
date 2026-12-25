@@ -63,7 +63,7 @@ contract UniversalEscrowVaultTest is Test {
     function _structHash(UniversalEscrowVault.DealIntent memory intent) internal view returns (bytes32) {
         return keccak256(
             abi.encode(
-                vault.UNIVERSAL_DEAL_INTENT_V2_TYPEHASH(),
+                vault.UNIVERSAL_DEAL_INTENT_V3_TYPEHASH(),
                 intent.buyer,
                 intent.provider,
                 intent.amount,
@@ -73,7 +73,8 @@ contract UniversalEscrowVaultTest is Test {
                 intent.schemaHash,
                 intent.parentDealId,
                 keccak256(abi.encodePacked(intent.milestones)),
-                intent.referrer
+                intent.referrer,
+                intent.deliveryWindow
             )
         );
     }
@@ -114,7 +115,8 @@ contract UniversalEscrowVaultTest is Test {
             schemaHash: SCHEMA_V1,
             parentDealId: bytes32(0),
             milestones: milestones,
-            referrer: address(0)
+            referrer: address(0),
+            deliveryWindow: 0
         });
     }
 
@@ -499,7 +501,8 @@ contract UniversalEscrowVaultTest is Test {
             schemaHash: keccak256("schema-compute-v1"),
             parentDealId: parentDealId,
             milestones: _singleMilestone(20_000_000),
-            referrer: address(0)
+            referrer: address(0),
+            deliveryWindow: 0
         });
         bytes memory sig = _sign(buyerPk, intent);
         bytes32 dealId = vault.deriveDealId(intent);
@@ -539,7 +542,8 @@ contract UniversalEscrowVaultTest is Test {
             schemaHash: SCHEMA_V1,
             parentDealId: keccak256("nonexistent-parent"),
             milestones: _singleMilestone(20_000_000),
-            referrer: address(0)
+            referrer: address(0),
+            deliveryWindow: 0
         });
         bytes memory sig = _sign(buyerPk, intent);
         vault.fund(intent, sig); // must not revert
@@ -592,7 +596,8 @@ contract UniversalEscrowVaultTest is Test {
             amount: 5_000_000,
             nonce: bytes32("v2sig"),
             expiry: uint64(block.timestamp + 1 hours),
-            mode: 1 // MODE_HELD — v1 binds the settlement mode into the signed struct (2026-12-24)
+            mode: 1, // MODE_HELD — v1 binds the settlement mode into the signed struct (2026-12-24)
+            deliveryWindow: 0
         });
 
         vm.expectRevert(bytes("INVALID_SIGNATURE"));
@@ -653,7 +658,8 @@ contract UniversalEscrowVaultTest is Test {
             schemaHash: SCHEMA_V1,
             parentDealId: bytes32(0),
             milestones: milestones,
-            referrer: ref
+            referrer: ref,
+            deliveryWindow: 0
         });
     }
 
@@ -1187,15 +1193,18 @@ contract UniversalEscrowVaultTest is Test {
         assertEq(usdc.balanceOf(buyer), buyerBalBefore + 10_000_000);
     }
 
-    function test_DeliveryWindow_LongExpiry_RefundStillWaitsForExpiry() public {
-        // Expiry later than fundedAt + window: the expiry governs.
+    function test_DeliveryWindow_LongExpiry_RefundFollowsWindow_NotExpiry() public {
+        // Round 2 (2026-12-25): expiry is only the funding deadline
+        // now — it no longer extends the refund wait. With
+        // deliveryWindow = 0 the refund opens at fundedAt +
+        // MIN_DELIVERY_WINDOW despite the day-long expiry.
         uint64 expiry = uint64(block.timestamp + 1 days);
+        uint64 fundedAt = uint64(block.timestamp);
         bytes32 dealId = _fund(10_000_000, bytes32("win3"), _singleMilestone(10_000_000), expiry);
-        assertEq(vault.refundOpensAt(dealId), expiry);
+        assertEq(vault.refundOpensAt(dealId), fundedAt + vault.MIN_DELIVERY_WINDOW());
 
-        vm.warp(block.timestamp + vault.MIN_DELIVERY_WINDOW() + 1);
-        vm.expectRevert(bytes("NOT_EXPIRED"));
-        vault.refund(dealId);
+        vm.warp(fundedAt + vault.MIN_DELIVERY_WINDOW() + 1);
+        vault.refund(dealId); // succeeds despite the intent being unexpired
     }
 
     function test_ERC1271_ContractWallet_CanFund() public {
@@ -1218,7 +1227,8 @@ contract UniversalEscrowVaultTest is Test {
             schemaHash: SCHEMA_V1,
             parentDealId: bytes32(0),
             milestones: _singleMilestone(amount),
-            referrer: address(0)
+            referrer: address(0),
+            deliveryWindow: 0
         });
         bytes memory sig = _sign(walletOwnerPk, intent);
 
@@ -1238,7 +1248,8 @@ contract UniversalEscrowVaultTest is Test {
             schemaHash: SCHEMA_V1,
             parentDealId: bytes32(0),
             milestones: _singleMilestone(amount),
-            referrer: address(0)
+            referrer: address(0),
+            deliveryWindow: 0
         });
         bytes memory badSig = _sign(otherPk, intent2);
         vm.expectRevert(bytes("INVALID_SIGNATURE"));
@@ -1265,7 +1276,8 @@ contract UniversalEscrowVaultTest is Test {
             schemaHash: SCHEMA_V1,
             parentDealId: bytes32(0),
             milestones: _singleMilestone(amount),
-            referrer: address(0)
+            referrer: address(0),
+            deliveryWindow: 0
         });
         vault.fund(intent, _sign(walletOwnerPk, intent));
         bytes32 dealId = vault.deriveDealId(intent);
@@ -1297,5 +1309,353 @@ contract UniversalEscrowVaultTest is Test {
         vault.acceptOwnership();
         assertEq(vault.owner(), newOwner);
         assertEq(vault.pendingOwner(), address(0));
+    }
+
+    // ==================== it44 round 2 (2026-12-25) ====================
+    // Cancel: a buyer-only, pre-funding kill switch for ONE intent.
+    // Signed delivery window: counted from funding; expiry is only the
+    // funding deadline. Both flagged by it44 against this contract.
+
+    function _intentWindow(uint256 amount, uint64 expiry, bytes32 nonce, uint256[] memory milestones, uint64 window)
+        internal view returns (UniversalEscrowVault.DealIntent memory)
+    {
+        UniversalEscrowVault.DealIntent memory intent = _intent(amount, expiry, nonce, milestones);
+        intent.deliveryWindow = window;
+        return intent;
+    }
+
+    function test_Cancel_BlocksFund_V2() public {
+        UniversalEscrowVault.DealIntent memory intent =
+            _intent(10_000_000, uint64(block.timestamp + 1 days), bytes32("cx1"), _singleMilestone(10_000_000));
+        bytes memory sig = _sign(buyerPk, intent);
+
+        vm.prank(buyer);
+        vault.cancelIntent(intent);
+        assertTrue(vault.cancelledIntents(vault.deriveDealId(intent)));
+
+        vm.expectRevert(bytes("INTENT_CANCELLED"));
+        vault.fund(intent, sig);
+    }
+
+    function test_Cancel_NonBuyerReverts_V2() public {
+        UniversalEscrowVault.DealIntent memory intent =
+            _intent(10_000_000, uint64(block.timestamp + 1 days), bytes32("cx2"), _singleMilestone(10_000_000));
+
+        vm.prank(other);
+        vm.expectRevert(bytes("NOT_BUYER"));
+        vault.cancelIntent(intent);
+
+        vm.prank(provider);
+        vm.expectRevert(bytes("NOT_BUYER"));
+        vault.cancelIntent(intent);
+    }
+
+    function test_Cancel_AfterFunding_Reverts_V2() public {
+        UniversalEscrowVault.DealIntent memory intent =
+            _intent(10_000_000, uint64(block.timestamp + 1 days), bytes32("cx3"), _singleMilestone(10_000_000));
+        bytes memory sig = _sign(buyerPk, intent);
+        vault.fund(intent, sig);
+
+        vm.prank(buyer);
+        vm.expectRevert(bytes("DEAL_EXISTS"));
+        vault.cancelIntent(intent);
+    }
+
+    function test_Cancel_LeavesOtherIntentsFundable_V2() public {
+        // Same allowance blast-radius point as v1: cancelling one
+        // intent leaves the buyer's other intents fundable.
+        UniversalEscrowVault.DealIntent memory doomed =
+            _intent(10_000_000, uint64(block.timestamp + 1 days), bytes32("cx4a"), _singleMilestone(10_000_000));
+        UniversalEscrowVault.DealIntent memory keeper =
+            _intent(12_000_000, uint64(block.timestamp + 1 days), bytes32("cx4b"), _singleMilestone(12_000_000));
+        bytes memory doomedSig = _sign(buyerPk, doomed);
+        bytes memory keeperSig = _sign(buyerPk, keeper);
+
+        vm.prank(buyer);
+        vault.cancelIntent(doomed);
+
+        vm.expectRevert(bytes("INTENT_CANCELLED"));
+        vault.fund(doomed, doomedSig);
+
+        vault.fund(keeper, keeperSig);
+        assertEq(usdc.balanceOf(address(vault)), 12_000_000);
+    }
+
+    function test_DeliveryWindow_ThirdPartyFundsNearExpiry_GetsFullSignedWindow_V2() public {
+        // it44's scenario on the universal vault: 24h expiry, 24h
+        // signed delivery window, third party funds at the last
+        // second — refund must open 24h after FUNDING, not 1h.
+        uint64 expiry = uint64(block.timestamp + 24 hours);
+        UniversalEscrowVault.DealIntent memory intent =
+            _intentWindow(10_000_000, expiry, bytes32("win24"), _singleMilestone(10_000_000), 24 hours);
+        bytes memory sig = _sign(buyerPk, intent);
+
+        vm.warp(expiry - 10);
+        uint64 fundedAt = uint64(block.timestamp);
+        vm.prank(other); // permissionless fund
+        vault.fund(intent, sig);
+        bytes32 dealId = vault.deriveDealId(intent);
+
+        assertEq(vault.refundOpensAt(dealId), fundedAt + 24 hours);
+
+        // One hour in: refund still closed, milestone release still open.
+        vm.warp(fundedAt + 1 hours);
+        vm.expectRevert(bytes("NOT_EXPIRED"));
+        vault.refund(dealId);
+        vm.prank(relayerOwner);
+        vault.releaseMilestone(dealId, 0);
+        assertEq(usdc.balanceOf(provider), 9_800_000); // 2% held fee
+    }
+
+    function test_DeliveryWindow_RefundAfterFullSignedWindow_V2() public {
+        uint64 expiry = uint64(block.timestamp + 24 hours);
+        UniversalEscrowVault.DealIntent memory intent =
+            _intentWindow(10_000_000, expiry, bytes32("win24b"), _singleMilestone(10_000_000), 24 hours);
+        bytes memory sig = _sign(buyerPk, intent);
+
+        uint64 fundedAt = uint64(block.timestamp);
+        vault.fund(intent, sig);
+        bytes32 dealId = vault.deriveDealId(intent);
+
+        vm.warp(fundedAt + 24 hours + 1);
+        uint256 buyerBalBefore = usdc.balanceOf(buyer);
+        vault.refund(dealId);
+        assertEq(usdc.balanceOf(buyer), buyerBalBefore + 10_000_000);
+    }
+
+    function test_DeliveryWindow_BelowMin_FloorsAtMinDeliveryWindow_V2() public {
+        UniversalEscrowVault.DealIntent memory intent = _intentWindow(
+            10_000_000, uint64(block.timestamp + 1 days), bytes32("winfloor"), _singleMilestone(10_000_000), 10 minutes
+        );
+        bytes memory sig = _sign(buyerPk, intent);
+
+        uint64 fundedAt = uint64(block.timestamp);
+        vault.fund(intent, sig);
+        assertEq(vault.refundOpensAt(vault.deriveDealId(intent)), fundedAt + vault.MIN_DELIVERY_WINDOW());
+    }
+
+    function test_DeliveryWindow_TamperedWindow_InvalidSignature_V2() public {
+        UniversalEscrowVault.DealIntent memory intent = _intentWindow(
+            10_000_000, uint64(block.timestamp + 1 days), bytes32("winbind"), _singleMilestone(10_000_000), 24 hours
+        );
+        bytes memory sig = _sign(buyerPk, intent);
+
+        intent.deliveryWindow = 0;
+        vm.expectRevert(bytes("INVALID_SIGNATURE"));
+        vault.fund(intent, sig);
+    }
+
+    // ==================== audit sweep (2026-12-25) ====================
+
+    function test_Dispute_ResolveToProvider_DustRemainder_REGRESSION() public {
+        // REGRESSION (audit sweep 2026-12-25): resolving a dispute in
+        // the provider's favor on a DUST remainder reverted with an
+        // arithmetic underflow. On a 5_000-atomic remainder the normal
+        // held fee is minimum-capped at the whole remainder (net = 0),
+        // and resolveDispute then subtracted the 50-atomic dispute fee
+        // from that zero net. fee + dispute fee must never exceed the
+        // remainder (that would also overdraw other deals' principal);
+        // the dispute fee is now capped at the provider's net.
+        uint256 amount = 5_000;
+        UniversalEscrowVault.DealIntent memory intent =
+            _intent(amount, uint64(block.timestamp + 1 days), bytes32("dust1"), _singleMilestone(amount));
+        bytes memory sig = _sign(buyerPk, intent);
+        vault.fund(intent, sig);
+        bytes32 dealId = vault.deriveDealId(intent);
+
+        vm.prank(buyer);
+        vault.raiseDispute(dealId);
+
+        vm.prank(relayerOwner);
+        vault.resolveDispute(dealId, true); // must NOT revert
+
+        assertEq(usdc.balanceOf(feeSink), amount); // whole remainder is the (capped) fee take
+        assertEq(usdc.balanceOf(provider), 0);
+        assertEq(usdc.balanceOf(address(vault)), 0);
+    }
+
+    function test_Audit_AllowanceRevokedBetweenSignAndFund_Reverts_V2() public {
+        UniversalEscrowVault.DealIntent memory intent =
+            _intent(5_000_000, uint64(block.timestamp + 1 hours), bytes32("rev1"), _singleMilestone(5_000_000));
+        bytes memory sig = _sign(buyerPk, intent);
+
+        vm.prank(buyer);
+        usdc.approve(address(vault), 0);
+
+        vm.expectRevert();
+        vault.fund(intent, sig);
+    }
+
+    function test_Audit_FundRevertsOnExpiredIntent_V2() public {
+        UniversalEscrowVault.DealIntent memory intent =
+            _intent(5_000_000, uint64(block.timestamp), bytes32("exp2"), _singleMilestone(5_000_000));
+        bytes memory sig = _sign(buyerPk, intent);
+
+        vm.warp(block.timestamp + 1);
+        vm.expectRevert(bytes("EXPIRED"));
+        vault.fund(intent, sig);
+    }
+
+    function test_Dispute_ResolveAfterDeadline_Reverts() public {
+        bytes32 dealId = _fund(10_000_000, bytes32("dlate"), _singleMilestone(10_000_000), uint64(block.timestamp + 1 days));
+        vm.prank(buyer);
+        vault.raiseDispute(dealId);
+
+        vm.warp(block.timestamp + vault.DISPUTE_TIMEOUT() + 1);
+        vm.prank(relayerOwner);
+        vm.expectRevert(bytes("DISPUTE_TIMED_OUT"));
+        vault.resolveDispute(dealId, true);
+    }
+
+    function test_Dispute_RaiseOnSettledDeal_Reverts() public {
+        bytes32 dealId = _fund(10_000_000, bytes32("dset"), _singleMilestone(10_000_000), uint64(block.timestamp + 1 days));
+        vm.prank(relayerOwner);
+        vault.releaseMilestone(dealId, 0); // settles the single-milestone deal
+
+        vm.prank(buyer);
+        vm.expectRevert(bytes("NOT_HELD"));
+        vault.raiseDispute(dealId);
+    }
+
+    function test_Dispute_ReleasesBlockedWhileDisputed() public {
+        uint256[] memory ms = new uint256[](2);
+        ms[0] = 5_000_000;
+        ms[1] = 5_000_000;
+        UniversalEscrowVault.DealIntent memory intent =
+            _intent(10_000_000, uint64(block.timestamp + 1 days), bytes32("dblock"), ms);
+        bytes memory sig = _sign(buyerPk, intent);
+        vault.fund(intent, sig);
+        bytes32 dealId = vault.deriveDealId(intent);
+
+        vm.prank(provider);
+        vault.raiseDispute(dealId);
+
+        vm.prank(relayerOwner);
+        vm.expectRevert(bytes("NOT_HELD"));
+        vault.releaseMilestone(dealId, 0);
+
+        address[] memory recipients = new address[](1);
+        recipients[0] = provider;
+        uint256[] memory bps = new uint256[](1);
+        bps[0] = 10_000;
+        vm.prank(relayerOwner);
+        vm.expectRevert(bytes("NOT_HELD"));
+        vault.releaseSplit(dealId, recipients, bps);
+    }
+
+    function test_Dispute_RefundBeforeDeadline_Reverts() public {
+        bytes32 dealId = _fund(10_000_000, bytes32("dearly"), _singleMilestone(10_000_000), uint64(block.timestamp + 100));
+        vm.prank(buyer);
+        vault.raiseDispute(dealId);
+
+        // Past refundOpensAt but inside the dispute window: the plain
+        // refund path must stay closed until the dispute times out.
+        vm.warp(block.timestamp + vault.MIN_DELIVERY_WINDOW() + 1);
+        vm.expectRevert(bytes("DISPUTE_NOT_TIMED_OUT"));
+        vault.refund(dealId);
+    }
+
+    function test_Split_AfterSettled_Reverts() public {
+        bytes32 dealId = _fund(10_000_000, bytes32("splitset"), _singleMilestone(10_000_000), uint64(block.timestamp + 1 days));
+        vm.prank(relayerOwner);
+        vault.releaseMilestone(dealId, 0);
+
+        address[] memory recipients = new address[](1);
+        recipients[0] = provider;
+        uint256[] memory bps = new uint256[](1);
+        bps[0] = 10_000;
+        vm.prank(relayerOwner);
+        vm.expectRevert(bytes("NOT_HELD"));
+        vault.releaseSplit(dealId, recipients, bps);
+    }
+
+    function test_Cancel_WhilePaused_StillWorks_V2() public {
+        UniversalEscrowVault.DealIntent memory intent =
+            _intent(5_000_000, uint64(block.timestamp + 1 hours), bytes32("cxp2"), _singleMilestone(5_000_000));
+        bytes memory sig = _sign(buyerPk, intent);
+
+        vm.prank(relayerOwner);
+        vault.pause();
+
+        vm.prank(buyer);
+        vault.cancelIntent(intent);
+
+        vm.prank(relayerOwner);
+        vault.unpause();
+        vm.expectRevert(bytes("INTENT_CANCELLED"));
+        vault.fund(intent, sig);
+    }
+
+    function testFuzz_Audit_DeliveryWindow_RefundOpensAt_V2(uint64 window, uint64 fundDelay) public {
+        window = uint64(bound(window, 0, 30 days));
+        fundDelay = uint64(bound(fundDelay, 0, 1 days));
+        uint64 expiry = uint64(block.timestamp + 2 days);
+
+        UniversalEscrowVault.DealIntent memory intent = _intentWindow(
+            10_000_000, expiry, keccak256(abi.encodePacked("wf2", window, fundDelay)), _singleMilestone(10_000_000), window
+        );
+        bytes memory sig = _sign(buyerPk, intent);
+
+        vm.warp(block.timestamp + fundDelay);
+        uint64 fundedAt = uint64(block.timestamp);
+        vault.fund(intent, sig);
+
+        uint64 expectedWindow = window > vault.MIN_DELIVERY_WINDOW() ? window : vault.MIN_DELIVERY_WINDOW();
+        assertEq(vault.refundOpensAt(vault.deriveDealId(intent)), fundedAt + expectedWindow);
+    }
+
+    function testFuzz_Audit_FeeBounds_V2(uint256 amount, uint256 tierAmount, bool held) public view {
+        amount = bound(amount, 1, 1_000_000_000_000_000);
+        tierAmount = bound(tierAmount, 1, 1_000_000_000_000_000);
+        // Fresh buyer: zero cumulative volume, not premium, no referrer —
+        // quoteFee must reduce to the documented base schedule.
+        (uint256 fee, uint256 net, , , uint256 bpsCharged) = vault.quoteFee(buyer, amount, held, false, tierAmount);
+
+        uint256 expectedBps = held
+            ? (tierAmount < vault.HELD_TIER_THRESHOLD() ? vault.FEE_BPS_HELD_LOW() : vault.FEE_BPS_HELD_HIGH())
+            : vault.FEE_BPS_INSTANT();
+        uint256 minFee = held ? vault.MIN_FEE_HELD() : vault.MIN_FEE_INSTANT();
+        uint256 expectedFee = (amount * expectedBps) / vault.BPS_DENOM();
+        if (expectedFee < minFee) expectedFee = amount < minFee ? amount : minFee;
+
+        assertEq(bpsCharged, expectedBps);
+        assertEq(fee, expectedFee);
+        assertEq(fee + net, amount);
+        assertLe(fee, amount);
+    }
+
+    function test_Audit_Invariant_VaultBalanceEqualsOpenRemainders_V2() public {
+        uint256 feeSinkBefore = usdc.balanceOf(feeSink);
+
+        // Deal A: 40 USDC single milestone. Deal B: 30 USDC, [10, 20].
+        bytes32 aId = _fund(40_000_000, bytes32("invA2"), _singleMilestone(40_000_000), uint64(block.timestamp + 1 days));
+        uint256[] memory ms = new uint256[](2);
+        ms[0] = 10_000_000;
+        ms[1] = 20_000_000;
+        UniversalEscrowVault.DealIntent memory b =
+            _intent(30_000_000, uint64(block.timestamp + 1 days), bytes32("invB2"), ms);
+        vault.fund(b, _sign(buyerPk, b));
+        bytes32 bId = vault.deriveDealId(b);
+        assertEq(usdc.balanceOf(address(vault)), 70_000_000);
+
+        // Settle A in full (2% of 40 = 800_000 fee); release B milestone 0
+        // (tier on B's 30 total: 2% of the 10 slice = 200_000 fee).
+        vm.startPrank(relayerOwner);
+        vault.releaseMilestone(aId, 0);
+        vault.releaseMilestone(bId, 0);
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(address(vault)), 20_000_000); // exactly B's remainder
+
+        // Dispute B, let it time out: the full 20 remainder returns to
+        // the buyer with NO fee of any kind.
+        vm.prank(provider);
+        vault.raiseDispute(bId);
+        uint256 buyerBefore = usdc.balanceOf(buyer);
+        vm.warp(block.timestamp + vault.DISPUTE_TIMEOUT() + 1);
+        vault.refund(bId);
+
+        assertEq(usdc.balanceOf(address(vault)), 0);
+        assertEq(usdc.balanceOf(buyer), buyerBefore + 20_000_000);
+        assertEq(usdc.balanceOf(feeSink), feeSinkBefore + 800_000 + 200_000);
     }
 }

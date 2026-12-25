@@ -45,6 +45,15 @@ import "@openzeppelin/contracts/utils/Pausable.sol";
 ///      so no live deal and no live signature exists to break. The worker
 ///      must sign the V2 struct from now on.
 ///
+///      INTENT VERSIONING (v2.2) — READ THIS:
+///      The typehash is now "UniversalDealIntentV3": it appends the
+///      signed `deliveryWindow` (seconds, counted from funding — see
+///      the round-2 note under SECURITY FIXES). Same rule as the V2
+///      bump: signatures for "UniversalDealIntentV2" do NOT validate
+///      here. Acceptable pre-deploy for the same reason: the universal
+///      vault has NEVER been deployed, so no live signature exists to
+///      break. The worker must sign the V3 struct from now on.
+///
 ///      MONETIZATION (v2.1):
 ///      - HELD vs INSTANT fees (schedule decided 2026-12-23, Cole).
 ///        Instant (computeFee(amount)): 150 bps flat. Held (milestones /
@@ -155,6 +164,22 @@ import "@openzeppelin/contracts/utils/Pausable.sol";
 ///        (fund() is the only entry point and every v2 deal is held),
 ///        so there is no second path for a signature to be replayed
 ///        onto. The v1 fix lives in EscrowVault.sol.
+///
+///      SECURITY FIXES (2026-12-25, it44 round 2 — both apply here
+///      exactly as in v1; he read this contract and flagged both):
+///      - NO CANCEL. An unfunded intent could only be neutralized by
+///        revoking the USDC allowance or moving the funds, and an
+///        allowance revoke kills EVERY pending intent sharing it.
+///        cancelIntent() is buyer-only, pre-funding only, and blocks
+///        exactly one dealId forever (INTENT_CANCELLED).
+///      - DELIVERY WINDOW CAME FROM EXPIRY. refundOpensAt was
+///        max(intent.expiry, fundedAt + MIN_DELIVERY_WINDOW), so a long
+///        delivery window forced a long expiry, and a last-second
+///        permissionless fund() still left the provider only
+///        MIN_DELIVERY_WINDOW. The intent now carries a signed
+///        `deliveryWindow` counted from funding:
+///        refundOpensAt = fundedAt + max(deliveryWindow,
+///        MIN_DELIVERY_WINDOW). Expiry is purely the funding deadline.
 contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable {
     using SafeERC20 for IERC20;
 
@@ -210,14 +235,24 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
     // V2 typehash — "UniversalDealIntentV2" adds `referrer`. The original
     // "UniversalDealIntent" typehash (no referrer) is RETIRED; signatures
     // for it do NOT validate here. See the INTENT VERSIONING note above.
+    // RETIRED (2026-12-25): kept as the historical V2 hash value; the
+    // vault no longer verifies against it (V3 below is current).
     bytes32 public constant UNIVERSAL_DEAL_INTENT_V2_TYPEHASH = keccak256(
         "UniversalDealIntentV2(address buyer,address provider,uint256 amount,bytes32 nonce,uint64 expiry,bytes32 taskType,bytes32 schemaHash,bytes32 parentDealId,uint256[] milestones,address referrer)"
     );
 
-    /// @dev Deprecated alias: returns the V2 typehash. Kept so existing
-    ///      readers of UNIVERSAL_DEAL_INTENT_TYPEHASH() keep working; the
-    ///      original UniversalDealIntent typehash value is gone.
-    bytes32 public constant UNIVERSAL_DEAL_INTENT_TYPEHASH = UNIVERSAL_DEAL_INTENT_V2_TYPEHASH;
+    // V3 typehash (2026-12-25, it44 round 2) — appends the signed
+    // `deliveryWindow` (uint64 seconds, counted from funding). V2
+    // signatures do NOT validate here; see INTENT VERSIONING (v2.2).
+    bytes32 public constant UNIVERSAL_DEAL_INTENT_V3_TYPEHASH = keccak256(
+        "UniversalDealIntentV3(address buyer,address provider,uint256 amount,bytes32 nonce,uint64 expiry,bytes32 taskType,bytes32 schemaHash,bytes32 parentDealId,uint256[] milestones,address referrer,uint64 deliveryWindow)"
+    );
+
+    /// @dev Deprecated alias: returns the CURRENT (V3) typehash. Kept so
+    ///      existing readers of UNIVERSAL_DEAL_INTENT_TYPEHASH() keep
+    ///      working; the original UniversalDealIntent and V2 typehash
+    ///      values are gone from verification.
+    bytes32 public constant UNIVERSAL_DEAL_INTENT_TYPEHASH = UNIVERSAL_DEAL_INTENT_V3_TYPEHASH;
 
     enum Status { NONE, HELD, SETTLED, REFUNDED, DISPUTED } // DISPUTED appended last: 0-3 keep their values
 
@@ -247,9 +282,18 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
         bytes32 parentDealId;
         uint256[] milestones;
         address referrer; // fee-share recipient (may be zero); part of the V2 typehash
+        // Signed delivery window in seconds, counted from FUNDING (V3
+        // typehash). 0 = the MIN_DELIVERY_WINDOW floor applies.
+        uint64 deliveryWindow;
     }
 
     mapping(bytes32 => Deal) public deals;
+
+    /// @notice Intents the buyer cancelled before funding (2026-12-25,
+    ///         it44 round 2). Keyed by the derived dealId; once set it
+    ///         can never be unset, and fund() reverts INTENT_CANCELLED.
+    ///         Same separate-mapping pattern as disputeDeadlines.
+    mapping(bytes32 => bool) public cancelledIntents;
 
     /// @notice Dispute resolution deadline (unix seconds) per deal, set
     ///         when a dispute is raised: raise time + DISPUTE_TIMEOUT.
@@ -259,10 +303,12 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
     mapping(bytes32 => uint64) public disputeDeadlines;
 
     /// @notice When the permissionless refund opens for a HELD deal:
-    ///         max(intent.expiry, fundedAt + MIN_DELIVERY_WINDOW), set
-    ///         at fund time. Releases are valid up to and including this
-    ///         timestamp; refund only after it. Same separate-mapping
-    ///         pattern as disputeDeadlines (getter layout never changes).
+    ///         fundedAt + max(intent.deliveryWindow, MIN_DELIVERY_WINDOW),
+    ///         set at fund time (2026-12-25: the window is signed and
+    ///         counted from funding; expiry no longer plays a part here).
+    ///         Releases are valid up to and including this timestamp;
+    ///         refund only after it. Same separate-mapping pattern as
+    ///         disputeDeadlines (getter layout never changes).
     mapping(bytes32 => uint64) public refundOpensAt;
 
     /// @notice Gross USDC settled per buyer (6 decimals). Credited ONLY on
@@ -283,6 +329,7 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
         bytes32 schemaHash,
         bytes32 parentDealId
     );
+    event IntentCancelled(bytes32 indexed dealId, address indexed buyer);
     event DealChained(bytes32 indexed dealId, bytes32 indexed parentDealId, address indexed buyer, address provider);
     event MilestoneReleased(
         bytes32 indexed dealId,
@@ -486,7 +533,30 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
             intent.schemaHash,
             intent.parentDealId,
             keccak256(abi.encodePacked(intent.milestones)),
-            intent.referrer
+            intent.referrer,
+            intent.deliveryWindow
+        ));
+    }
+
+    /// @dev EIP-712 struct hash of an intent. In its own frame: the
+    ///      12-word abi.encode overflows the stack inside _verifyIntent
+    ///      (which also carries the milestone-sum locals). Dynamic
+    ///      arrays encode as keccak256 of the concatenated 32-byte
+    ///      encodings of their elements.
+    function _intentStructHash(DealIntent calldata intent) internal pure returns (bytes32) {
+        return keccak256(abi.encode(
+            UNIVERSAL_DEAL_INTENT_V3_TYPEHASH,
+            intent.buyer,
+            intent.provider,
+            intent.amount,
+            intent.nonce,
+            intent.expiry,
+            intent.taskType,
+            intent.schemaHash,
+            intent.parentDealId,
+            keccak256(abi.encodePacked(intent.milestones)),
+            intent.referrer,
+            intent.deliveryWindow
         ));
     }
 
@@ -508,24 +578,9 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
 
         dealId = deriveDealId(intent);
         require(deals[dealId].status == Status.NONE, "DEAL_EXISTS");
+        require(!cancelledIntents[dealId], "INTENT_CANCELLED");
 
-        // EIP-712: dynamic arrays encode as keccak256 of the concatenated
-        // 32-byte encodings of their elements.
-        bytes32 structHash = keccak256(abi.encode(
-            UNIVERSAL_DEAL_INTENT_V2_TYPEHASH,
-            intent.buyer,
-            intent.provider,
-            intent.amount,
-            intent.nonce,
-            intent.expiry,
-            intent.taskType,
-            intent.schemaHash,
-            intent.parentDealId,
-            keccak256(abi.encodePacked(intent.milestones)),
-            intent.referrer
-        ));
-
-        bytes32 digest = _hashTypedDataV4(structHash);
+        bytes32 digest = _hashTypedDataV4(_intentStructHash(intent));
         // SignatureChecker: ECDSA for EOAs, ERC-1271 for contract
         // wallets — a smart wallet can be a buyer (2026-12-24 fix).
         require(
@@ -559,11 +614,12 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
             deal.milestones.push(intent.milestones[i]);
         }
 
-        // Separate the refund deadline from the signature deadline:
-        // the refund opens at the LATER of the intent's expiry and one
-        // MIN_DELIVERY_WINDOW after funding (see the header note).
-        uint64 windowEnd = uint64(block.timestamp) + MIN_DELIVERY_WINDOW;
-        refundOpensAt[dealId] = intent.expiry > windowEnd ? intent.expiry : windowEnd;
+        // The delivery window is signed and counted from FUNDING
+        // (2026-12-25, it44 round 2): the refund opens one delivery
+        // window after funding, floored at MIN_DELIVERY_WINDOW — see
+        // the header note. Expiry is only the funding deadline now.
+        uint64 window = intent.deliveryWindow > MIN_DELIVERY_WINDOW ? intent.deliveryWindow : MIN_DELIVERY_WINDOW;
+        refundOpensAt[dealId] = uint64(block.timestamp) + window;
 
         usdc.safeTransferFrom(intent.buyer, address(this), intent.amount);
 
@@ -573,6 +629,27 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
             // nothing more. The parent is NEVER auto-paid on-chain.
             emit DealChained(dealId, intent.parentDealId, intent.buyer, intent.provider);
         }
+    }
+
+    /// @notice Cancel a signed-but-UNFUNDED intent (2026-12-25, it44
+    ///         round 2). Buyer only. Once cancelled, the intent's dealId
+    ///         can never be funded — fund() reverts INTENT_CANCELLED.
+    ///         Per-intent by design: the previous alternatives (revoke
+    ///         the USDC allowance, move the funds) are all-or-nothing
+    ///         across EVERY pending intent sharing the allowance; this
+    ///         blocks exactly one dealId and leaves the buyer's other
+    ///         signed intents fundable. No signature is checked — only
+    ///         intent.buyer can call, and cancelling can only block the
+    ///         caller's own intent. Impossible after funding (a funded
+    ///         deal exists, so this reverts DEAL_EXISTS). Not blocked
+    ///         by pause, like refund().
+    function cancelIntent(DealIntent calldata intent) external {
+        require(msg.sender == intent.buyer, "NOT_BUYER");
+        bytes32 dealId = deriveDealId(intent);
+        require(deals[dealId].status == Status.NONE, "DEAL_EXISTS");
+        require(!cancelledIntents[dealId], "INTENT_CANCELLED");
+        cancelledIntents[dealId] = true;
+        emit IntentCancelled(dealId, intent.buyer);
     }
 
     /// @notice Release one milestone, in order. Owner (relayer) only.
@@ -676,8 +753,8 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
     }
 
     /// @notice Refund the UNRELEASED remainder only, after the refund
-    ///         window opens (refundOpensAt: the later of the intent
-    ///         expiry and fundedAt + MIN_DELIVERY_WINDOW).
+    ///         window opens (refundOpensAt: fundedAt + the signed
+    ///         delivery window, floored at MIN_DELIVERY_WINDOW).
     ///         Permissionless (anyone can call, e.g. a cron sweep).
     ///         NOT blocked by pause.
     ///         DISPUTED deals take a separate branch: the dispute freeze
@@ -801,7 +878,18 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
         if (releaseToProvider) {
             // Normal held fee on the remainder; tier on the deal total.
             (uint256 fee, uint256 net, ) = _feeFor(deal.buyer, remaining, true, deal.amount);
-            uint256 toProvider = net - disputeFee;
+            // The dispute fee comes OUT of the provider's net, never on
+            // top of it (audit fix 2026-12-25): on a dust remainder the
+            // minimum-capped normal fee can consume the whole remainder
+            // (net = 0), and subtracting the full dispute fee underflowed
+            // — making resolution to the provider impossible in that
+            // band — while paying fee + dispute fee in full would
+            // overdraw other deals' held principal. Capping the dispute
+            // fee at the net keeps fee + dispute fee <= remainder in
+            // all cases; above the dust band (remainder > ~0.0101 USDC)
+            // the charged dispute fee is exactly 100 bps as documented.
+            uint256 disputeFeeCharged = disputeFee > net ? net : disputeFee;
+            uint256 toProvider = net - disputeFeeCharged;
 
             deal.releasedSoFar = deal.amount;
             deal.nextMilestone = deal.milestones.length;
@@ -810,12 +898,12 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
 
             // Referrer gets nothing on a disputed deal: feeSink takes the
             // normal fee AND the dispute fee in full.
-            uint256 totalFee = fee + disputeFee;
+            uint256 totalFee = fee + disputeFeeCharged;
             if (totalFee > 0) usdc.safeTransfer(feeSink, totalFee);
             usdc.safeTransfer(deal.provider, toProvider);
 
             emit FeeSplit(dealId, deal.referrer, 0, totalFee, totalFee);
-            emit DisputeResolved(dealId, true, deal.provider, toProvider, fee, disputeFee);
+            emit DisputeResolved(dealId, true, deal.provider, toProvider, fee, disputeFeeCharged);
         } else {
             uint256 toBuyer = remaining - disputeFee;
 

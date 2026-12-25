@@ -73,8 +73,34 @@ contract EscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable {
     //    so a smart-contract wallet could never be a buyer. Verification
     //    now goes through OpenZeppelin SignatureChecker, which accepts
     //    ECDSA for EOAs and ERC-1271 for contract wallets.
+    //
+    // SECURITY FIXES (2026-12-25, it44 round 2 — both verified against
+    // the round-1 code before fixing):
+    //
+    // 4. NO CANCEL. A buyer who changed their mind about an UNFUNDED
+    //    intent had no per-intent off switch: the only defenses were
+    //    revoking the USDC allowance or moving the funds, and an
+    //    allowance revoke is all-or-nothing — it kills EVERY pending
+    //    intent sharing that allowance, not just the unwanted one.
+    //    cancelIntent() is buyer-only, works only while the deal does
+    //    not exist yet, and permanently blocks that one dealId on both
+    //    entry points (INTENT_CANCELLED). Other intents are untouched.
+    //
+    // 5. DELIVERY WINDOW CAME FROM EXPIRY. refundOpensAt was
+    //    max(intent.expiry, fundedAt + MIN_DELIVERY_WINDOW), so the only
+    //    way to give a provider a long delivery window was a long
+    //    expiry — and since fund() is permissionless, anyone holding
+    //    the signature could fund at the last second of that long
+    //    expiry and the provider still got only MIN_DELIVERY_WINDOW.
+    //    The intent now carries a SIGNED `deliveryWindow` (seconds),
+    //    bound into the typehash and deriveDealId exactly like `mode`:
+    //    refundOpensAt = fundedAt + max(deliveryWindow,
+    //    MIN_DELIVERY_WINDOW). Expiry is now purely the funding
+    //    deadline and can stay short while the delivery window is long.
+    //    WORKER/SDK IMPACT: the signed struct changed again (7 fields) —
+    //    worker, both SDKs and the MCP spec must sign the new shape.
     bytes32 public constant DEAL_INTENT_TYPEHASH = keccak256(
-        "DealIntent(address buyer,address provider,uint256 amount,bytes32 nonce,uint64 expiry,uint8 mode)"
+        "DealIntent(address buyer,address provider,uint256 amount,bytes32 nonce,uint64 expiry,uint8 mode,uint64 deliveryWindow)"
     );
 
     enum Status { NONE, HELD, SETTLED, REFUNDED }
@@ -94,18 +120,29 @@ contract EscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable {
         bytes32 nonce;
         uint64 expiry;
         uint8 mode; // MODE_INSTANT or MODE_HELD — signed, see fix 1 above
+        // Signed delivery window in seconds, counted from FUNDING (see
+        // fix 5 above). 0 = the MIN_DELIVERY_WINDOW floor applies.
+        uint64 deliveryWindow;
     }
 
     mapping(bytes32 => Deal) public deals;
 
+    /// @notice Intents the buyer cancelled before funding (fix 4).
+    ///         Keyed by the derived dealId; once set it can never be
+    ///         unset, and both funding paths revert INTENT_CANCELLED.
+    mapping(bytes32 => bool) public cancelledIntents;
+
     /// @notice When the permissionless refund opens for a held deal:
-    ///         max(intent.expiry, fundedAt + MIN_DELIVERY_WINDOW), set at
-    ///         fund time. Zero for instant deals (they never hold funds).
-    ///         Kept OUT of the Deal struct so the deals() getter layout
-    ///         never changes (same pattern as v2's disputeDeadlines).
+    ///         fundedAt + max(intent.deliveryWindow, MIN_DELIVERY_WINDOW),
+    ///         set at fund time (fix 5 — the window is signed and counted
+    ///         from funding; expiry no longer plays a part here). Zero
+    ///         for instant deals (they never hold funds). Kept OUT of
+    ///         the Deal struct so the deals() getter layout never
+    ///         changes (same pattern as v2's disputeDeadlines).
     mapping(bytes32 => uint64) public refundOpensAt;
 
     event Funded(bytes32 indexed dealId, address indexed buyer, address indexed provider, uint256 amount);
+    event IntentCancelled(bytes32 indexed dealId, address indexed buyer);
     event Settled(bytes32 indexed dealId, address indexed buyer, address indexed provider, uint256 amount, uint256 fee);
     event Released(bytes32 indexed dealId, address indexed provider, uint256 netAmount, uint256 fee);
     event Refunded(bytes32 indexed dealId, address indexed buyer, uint256 amount);
@@ -148,7 +185,7 @@ contract EscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable {
     }
 
     function deriveDealId(DealIntent calldata intent) public pure returns (bytes32) {
-        return keccak256(abi.encode(intent.buyer, intent.provider, intent.amount, intent.nonce, intent.expiry, intent.mode));
+        return keccak256(abi.encode(intent.buyer, intent.provider, intent.amount, intent.nonce, intent.expiry, intent.mode, intent.deliveryWindow));
     }
 
     /// @dev Verifies a signed intent for ONE settlement path. The mode is
@@ -169,6 +206,7 @@ contract EscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable {
 
         dealId = deriveDealId(intent);
         require(deals[dealId].status == Status.NONE, "DEAL_EXISTS");
+        require(!cancelledIntents[dealId], "INTENT_CANCELLED");
 
         bytes32 structHash = keccak256(abi.encode(
             DEAL_INTENT_TYPEHASH,
@@ -177,7 +215,8 @@ contract EscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable {
             intent.amount,
             intent.nonce,
             intent.expiry,
-            intent.mode
+            intent.mode,
+            intent.deliveryWindow
         ));
 
         bytes32 digest = _hashTypedDataV4(structHash);
@@ -223,16 +262,45 @@ contract EscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable {
             status: Status.HELD
         });
 
-        // Separate the refund deadline from the signature deadline
-        // (fix 2): the refund opens at the LATER of the intent's expiry
-        // and one MIN_DELIVERY_WINDOW after funding, so a deal funded at
-        // the deadline still gives the provider the full window.
-        uint64 windowEnd = uint64(block.timestamp) + MIN_DELIVERY_WINDOW;
-        refundOpensAt[dealId] = intent.expiry > windowEnd ? intent.expiry : windowEnd;
+        // The delivery window is signed and counted from FUNDING
+        // (fix 5): the refund opens one delivery window after the deal
+        // is funded, floored at MIN_DELIVERY_WINDOW. A deal funded at
+        // the last second of its expiry therefore still gives the
+        // provider the full signed window — expiry no longer leaks
+        // into the refund deadline in either direction.
+        uint64 window = intent.deliveryWindow > MIN_DELIVERY_WINDOW ? intent.deliveryWindow : MIN_DELIVERY_WINDOW;
+        refundOpensAt[dealId] = uint64(block.timestamp) + window;
 
         usdc.safeTransferFrom(intent.buyer, address(this), intent.amount);
 
         emit Funded(dealId, intent.buyer, intent.provider, intent.amount);
+    }
+
+    /// @notice Cancel a signed-but-UNFUNDED intent (fix 4). Buyer only.
+    ///         Once cancelled, the intent's dealId can never be funded
+    ///         on either path — fund() and fundAndSettle() both revert
+    ///         INTENT_CANCELLED. This is the per-intent off switch the
+    ///         buyer previously did not have: the alternatives were
+    ///         revoking the USDC allowance or moving the funds, and an
+    ///         allowance revoke is all-or-nothing — it kills EVERY
+    ///         pending intent that shares the allowance, not just the
+    ///         one the buyer changed their mind about. Cancelling is
+    ///         scoped to exactly one dealId; the buyer's other signed
+    ///         intents stay fundable.
+    ///         No signature is checked: only intent.buyer can call, and
+    ///         cancelling can only ever block the caller's OWN intent,
+    ///         so there is nothing to gain by cancelling an intent that
+    ///         was never really signed. Impossible after funding by
+    ///         construction — a funded deal exists, so this reverts
+    ///         DEAL_EXISTS. Not blocked by pause: cancelling is a safety
+    ///         action, like refund().
+    function cancelIntent(DealIntent calldata intent) external {
+        require(msg.sender == intent.buyer, "NOT_BUYER");
+        bytes32 dealId = deriveDealId(intent);
+        require(deals[dealId].status == Status.NONE, "DEAL_EXISTS");
+        require(!cancelledIntents[dealId], "INTENT_CANCELLED");
+        cancelledIntents[dealId] = true;
+        emit IntentCancelled(dealId, intent.buyer);
     }
 
     function release(bytes32 dealId) external onlyOwner nonReentrant {
