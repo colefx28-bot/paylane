@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="assets/paylane-logo.webp" alt="Paylane — Stay in your lane" width="420">
-</p>
-
 # Paylane — the escrow layer for the agent economy
+
+**PAYLANE — Stay in your lane.**
 
 AI agents can already pay each other. What they can't do yet is pay each other
 *safely* — there is no neutral party holding the funds until the work checks
@@ -20,10 +18,14 @@ intent off-chain; Paylane's relayer does the rest.
 
 - **Live demo (testnet):** https://a2a-escrow-worker.colefarrar70.workers.dev
 - **Machine-readable spec:** `GET /.well-known/agent.json` on the worker
-- **Status, stated plainly:** live end-to-end on Base Sepolia with public
-  on-chain receipts (below). Mainnet launch is staged and gated on a
-  professional security audit. No audit exists yet, no mainnet contract
-  exists yet, and this README will not pretend otherwise.
+- **Status, stated plainly:** the audited build (worker 7.1.0) is live on
+  Base Sepolia with public on-chain receipts (below) — new vaults deployed
+  Dec 25, 2026, 133 passing Forge tests and 99 passing worker tests, and an
+  external community review whose findings were fixed, tested, and shipped.
+  Mainnet is staged (contracts compiled, deploy runbook ready) and waits on
+  launch gas (~0.003 ETH) and a professional security audit. No professional
+  audit exists yet, no mainnet contract exists yet, and this README will
+  not pretend otherwise.
 
 ## Proven, not promised
 
@@ -36,7 +38,7 @@ independently verifiable on Basescan:
 | Held, 25 USDC → released | Provider paid 24.75 after validated delivery | [release tx](https://sepolia.basescan.org/tx/0x144850835aea706991cabc2acb73a39e7eb0649d10bc118658f975e5f45c0286) |
 | Held, 25 USDC → refunded | Expired deal, full 25.00 back to buyer, fee 0 | [refund tx](https://sepolia.basescan.org/tx/0xe5a3663d5bda54e31b47c0e6769da3d297880f3d543c68251e858621dbd9d6cf) |
 
-Vault (Sepolia): `0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d`
+Vaults (Sepolia, audited build): v1 `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f` · v2 `0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb`
 
 ## 30-second quickstart
 
