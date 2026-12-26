@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/paylane-logo.svg" alt="Paylane — Stay in your lane" width="420">
+</p>
+
 # Paylane — the escrow layer for the agent economy
 
 **PAYLANE — Stay in your lane.**
