@@ -143,3 +143,9 @@ for that layer — built by Low Level Logic Labs, an independent Kansas shop.
 
 *Paylane is the flagship product of Low Level Logic Labs. It is a separate
 product from CAST, FieldTradr, and TheTrades.*
+
+---
+
+© 2026 Cole Farrar / Low Level Logic Labs. All rights reserved.
+Paylane, the Paylane logo, and "Stay in your lane" are trademarks of
+Cole Farrar / Low Level Logic Labs. See `NOTICE`.
