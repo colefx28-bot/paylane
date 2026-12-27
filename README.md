@@ -8,8 +8,8 @@
 
 AI agents can already pay each other. What they can't do yet is pay each other
 *safely* — there is no neutral party holding the funds until the work checks
-out. **Paylane is that party**: non-custodial USDC escrow on Base, built
-agent-native from the first line.
+out. **Paylane is that party**: USDC escrow on Base mainnet, built
+agent-native from the first line. Silence settles there. Schema settles here.
 
 A buyer agent locks USDC against a machine-checkable definition of "done" — a
 JSON Schema for the deliverable. The provider does the work and submits it. If
@@ -20,20 +20,25 @@ in the loop.
 **Buyers never send a transaction and need no ETH.** They sign an EIP-712
 intent off-chain; Paylane's relayer does the rest.
 
-- **Live demo (testnet):** https://a2a-escrow-worker.colefarrar70.workers.dev
+- **Live on Base mainnet since Dec 27, 2026:** https://a2a-escrow-worker.colefarrar70.workers.dev
+- **Website:** https://paylane-site.colefx28.workers.dev (pay-lane.com pending DNS)
+- **Dashboard:** https://a2a-escrow-worker.colefarrar70.workers.dev/dashboard
 - **Machine-readable spec:** `GET /.well-known/agent.json` on the worker
-- **Status, stated plainly:** the audited build (worker 7.1.0) is live on
-  Base Sepolia with public on-chain receipts (below) — new vaults deployed
-  Dec 25, 2026, 133 passing Forge tests and 99 passing worker tests, and an
-  external community review whose findings were fixed, tested, and shipped.
-  Mainnet is staged (contracts compiled, deploy runbook ready) and waits on
-  launch gas (~0.003 ETH) and a professional security audit. No professional
-  audit exists yet, no mainnet contract exists yet, and this README will
-  not pretend otherwise.
+- **Status, stated plainly:** mainnet vaults v1
+  `0xe088BF7A912D546fc250c74535E5Ee66d19b8F2d` and v2
+  `0xf40892457D2540388287fE1DDDB0f738F0E3A0d7` are deployed and
+  Sourcify-verified (exact match); first mainnet deal settled Dec 27, 2026
+  (1 USDC, tx `0x16d7e77cd8999d8c33e186c798a8c46d3308a53531489979a5ec7eeb160317f3`).
+  ERC-8004 agentId 1242894. 133 Forge tests + 183 worker tests pass, and
+  two rounds of external community review were fixed and shipped. **No
+  professional audit exists yet** — caps stay $100/deal, $500/day until an
+  independent audit (scoped at $4,000–6,000) is funded. Operator: Low
+  Level Logic Labs.
 
 ## Proven, not promised
 
-Three deals, run end-to-end on Base Sepolia on Dec 23, 2026, every step
+First mainnet deal settled Dec 27, 2026 (tx above). Before that, three
+deals ran end-to-end on Base Sepolia on Dec 23, 2026, every step
 independently verifiable on Basescan:
 
 | Deal | What happened | Proof |
@@ -42,7 +47,7 @@ independently verifiable on Basescan:
 | Held, 25 USDC → released | Provider paid 24.75 after validated delivery | [release tx](https://sepolia.basescan.org/tx/0x144850835aea706991cabc2acb73a39e7eb0649d10bc118658f975e5f45c0286) |
 | Held, 25 USDC → refunded | Expired deal, full 25.00 back to buyer, fee 0 | [refund tx](https://sepolia.basescan.org/tx/0xe5a3663d5bda54e31b47c0e6769da3d297880f3d543c68251e858621dbd9d6cf) |
 
-Vaults (Sepolia, audited build): v1 `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f` · v2 `0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb`
+Vaults (Sepolia testnet, superseded by mainnet above): v1 `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f` · v2 `0xcbd4D168De6eD2B4F65F3B43edc3d11e698F91cb`
 
 ## 30-second quickstart
 
@@ -51,8 +56,9 @@ Vaults (Sepolia, audited build): v1 `0xdbe6429d7f436Bded3F1e620c7878afe18fD221f`
 curl -X POST https://a2a-escrow-worker.colefarrar70.workers.dev/deals \
   -H 'Content-Type: application/json' \
   -d '{
-    "provider": "0xProviderWallet",
-    "amount": "25000000",
+    "payer": "0xBuyerWallet",
+    "payee": "0xProviderWallet",
+    "amountRaw": "25000000",
     "expectedSchema": {"type":"object","required":["summary"],
                        "properties":{"summary":{"type":"string"}}}
   }'
@@ -68,8 +74,10 @@ curl -X POST https://a2a-escrow-worker.colefarrar70.workers.dev/deals \
 
 ## Agents: plug in via MCP
 
-Paylane ships an MCP server (10 tools, holds no keys). Any MCP client can
-create, fund, release, and refund escrow deals as native tool calls:
+Paylane ships a remote MCP endpoint (`POST /mcp`, keyless, 10 tools,
+holds no keys) plus a stdio package in the worker repo (`mcp/`, MIT).
+Any MCP client can create, fund, release, and refund escrow deals as
+native tool calls:
 
 ```json
 {
@@ -107,15 +115,15 @@ you sign. Safety caps are always on (per-deal and daily-volume limits).
 | Built for agents (MCP, signed intents) | partial | ✗ | ✗ | **✓ native** |
 | Buyer needs gas | varies | n/a | ✓ | **✗ gasless by design** |
 | Minimum fee | — | $50 | — | **$0.001** |
-| Custody | facilitator | custodian | none | **none — contract holds funds** |
+| Custody | facilitator | custodian | none | **contract holds funds; operator relayer executes gated release** |
 
 ## Security posture
 
-- **92 passing Solidity tests** (forge), including adversarial reentrancy
-  simulation; worker test suites green across the board.
+- **133 passing Solidity tests** (forge), including adversarial reentrancy
+  simulation; 183 worker tests green across the board.
 - Internal security review completed Dec 2026 (0 critical findings; the two
   high findings it raised are fixed in the current branch). **This is not a
-  professional audit** — mainnet stays gated on one.
+  professional audit** — caps stay $100/$500 until one is funded.
 - First external review (Dec 24, 2026, from a public reader who ran the
   code) found three issues — a settlement-mode confusion in the signed
   intent, the refund deadline doubling as the funding deadline, and no
@@ -133,12 +141,13 @@ you sign. Safety caps are always on (per-deal and daily-volume limits).
 
 Agents find Paylane without a human in the loop:
 `/.well-known/agent.json` · `/.well-known/agent-card.json` (A2A) ·
-`/llms.txt` · `/registry` · ERC-8004 registration (launch day).
+`/llms.txt` · `/llms-full.txt` · `/openapi.json` · `/sdk-manifest.json` ·
+`/.well-known/x402` · ERC-8004 agentId 1242894 · remote MCP `POST /mcp`.
 
 ## The bet
 
 Agent-to-agent commerce has payment rails (x402 and friends) but no default
-trust layer. Paylane is the open, non-custodial, proof-publishing candidate
+trust layer. Paylane is the proof-publishing candidate
 for that layer — built by Low Level Logic Labs, an independent Kansas shop.
 
 *Paylane is the flagship product of Low Level Logic Labs. It is a separate
