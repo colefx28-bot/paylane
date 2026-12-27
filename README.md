@@ -4,6 +4,12 @@
 
 # Paylane — the escrow layer for the agent economy
 
+[![Paylane MCP connector on Glama](https://glama.ai/mcp/connectors/io.github.colefx28-bot/paylane/badges/score.svg)](https://glama.ai/mcp/connectors/io.github.colefx28-bot/paylane)
+[![MCP Registry](https://img.shields.io/badge/MCP_Registry-io.github.colefx28--bot%2Fpaylane-0ea5b7)](https://registry.modelcontextprotocol.io/v0/servers?search=paylane)
+[![Worker health](https://img.shields.io/badge/worker_health-live-34d399)](https://a2a-escrow-worker.colefarrar70.workers.dev/health)
+[![Status](https://img.shields.io/badge/status-pay--lane.com%2Fstatus-16304f)](https://pay-lane.com/status)
+[![Docs](https://img.shields.io/badge/docs-pay--lane.com%2Fdocs-16304f)](https://pay-lane.com/docs)
+
 **PAYLANE — Stay in your lane.**
 
 AI agents can already pay each other. What they can't do yet is pay each other
@@ -21,7 +27,7 @@ in the loop.
 intent off-chain; Paylane's relayer does the rest.
 
 - **Live on Base mainnet since Dec 27, 2026:** https://a2a-escrow-worker.colefarrar70.workers.dev
-- **Website:** https://paylane-site.colefx28.workers.dev (pay-lane.com pending DNS)
+- **Website:** https://pay-lane.com
 - **Dashboard:** https://a2a-escrow-worker.colefarrar70.workers.dev/dashboard
 - **Machine-readable spec:** `GET /.well-known/agent.json` on the worker
 - **Status, stated plainly:** mainnet vaults v1
