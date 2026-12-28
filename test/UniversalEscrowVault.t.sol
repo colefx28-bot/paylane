@@ -980,6 +980,47 @@ contract UniversalEscrowVaultTest is Test {
         assertEq(uint256(_status(dealId2)), uint256(UniversalEscrowVault.Status.DISPUTED));
     }
 
+    // Regression (it44 + Carlos/Zealynx, 2026-12-28): a dispute raised
+    // AFTER refundOpensAt froze the buyer's free full-principal refund
+    // for DISPUTE_TIMEOUT and resolveDispute could still pay the
+    // provider. Late disputes must revert; the refund path owns the
+    // deal once the window opens. Early disputes still work.
+    function test_Dispute_LateRaiseReverts_EarlyRaiseWorks_RefundStaysFree() public {
+        // Early: at exactly refundOpensAt the gate is still open (<=).
+        bytes32 early = _fund(10_000_000, bytes32("dpLate0"), _singleMilestone(10_000_000));
+        vm.warp(vault.refundOpensAt(early));
+        vm.prank(provider);
+        vault.raiseDispute(early);
+        assertEq(uint256(_status(early)), uint256(UniversalEscrowVault.Status.DISPUTED));
+
+        // Late: one second past refundOpensAt, neither party can dispute.
+        bytes32 dealId = _fund(10_000_000, bytes32("dpLate1"), _singleMilestone(10_000_000));
+        uint256 buyerBefore = usdc.balanceOf(buyer);
+        vm.warp(vault.refundOpensAt(dealId) + 1);
+
+        vm.prank(provider);
+        vm.expectRevert(bytes("REFUND_WINDOW_OPEN"));
+        vault.raiseDispute(dealId);
+
+        vm.prank(buyer);
+        vm.expectRevert(bytes("REFUND_WINDOW_OPEN"));
+        vault.raiseDispute(dealId);
+
+        // Relayed form hits the same gate in _raiseDispute.
+        bytes32 structHash = keccak256(abi.encode(vault.DISPUTE_RAISE_TYPEHASH(), dealId, buyer));
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", _domainSeparator(), structHash));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(buyerPk, digest);
+        vm.expectRevert(bytes("REFUND_WINDOW_OPEN"));
+        vault.raiseDisputeWithSig(dealId, buyer, abi.encodePacked(r, s, v));
+
+        // Deal untouched: still HELD, refund pays full principal, no fee.
+        assertEq(uint256(_status(dealId)), uint256(UniversalEscrowVault.Status.HELD));
+        vault.refund(dealId);
+        assertEq(usdc.balanceOf(buyer), buyerBefore + 10_000_000);
+        assertEq(usdc.balanceOf(provider), 0);
+        assertEq(uint256(_status(dealId)), uint256(UniversalEscrowVault.Status.REFUNDED));
+    }
+
     function test_Dispute_ResolveToProvider_NetMinusDisputeFee_ReferrerGetsNothing() public {
         bytes32 dealId = _fundRef(10_000_000, bytes32("dp3"), _singleMilestone(10_000_000), referrer);
 

@@ -796,7 +796,9 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
     }
 
     /// @notice Freeze a HELD deal for arbitration. Buyer or provider only,
-    ///         only once, only while HELD. Freezing blocks milestone /
+    ///         only once, only while HELD, and only before the refund
+    ///         window opens (block.timestamp <= refundOpensAt) — after
+    ///         that the refund path owns the deal. Freezing blocks milestone /
     ///         split releases AND refund() until the owner resolves it —
     ///         or until the dispute deadline passes (raise +
     ///         DISPUTE_TIMEOUT), after which refund() unfreezes the deal
@@ -832,6 +834,13 @@ contract UniversalEscrowVault is EIP712, Ownable2Step, ReentrancyGuard, Pausable
     function _raiseDispute(bytes32 dealId, address raiser) internal {
         Deal storage deal = deals[dealId];
         require(deal.status == Status.HELD, "NOT_HELD");
+        // Same refund-window gate as releases: once the refund window
+        // opens, the deal belongs to the refund path alone. Without
+        // this, a non-delivering provider could raise a dispute after
+        // the window opened, freeze the buyer's free full-principal
+        // refund for DISPUTE_TIMEOUT, and still be paid via
+        // resolveDispute (found by it44 + Carlos/Zealynx, 2026-12-28).
+        require(block.timestamp <= refundOpensAt[dealId], "REFUND_WINDOW_OPEN");
         require(raiser == deal.buyer || raiser == deal.provider, "NOT_PARTY");
 
         deal.status = Status.DISPUTED;
